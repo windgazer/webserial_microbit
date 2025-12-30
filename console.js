@@ -1,12 +1,15 @@
 (async () => {
-    if (window.microbit) {
-        console.log('Closing existing port:', window.microbit);
-        if (window.microbitReader) {
-            await window.microbitReader.releaseLock();
-        }
-        await window.microbit.close();
-        delete window.microbitReader;
-        delete window.microbit;
+    let SIGHUP = false;
+
+    if (window.microbitSIGHUP) {
+        window.window.microbitSIGHUP();
+        console.warn('Previous SIGHUP handler detected, resetting...');
+        await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+
+    window.microbitSIGHUP = () => {
+        SIGHUP = true;
+        console.warn('SIGHUP received, closing port...');
     }
 
     /**
@@ -16,17 +19,18 @@
      * @returns string[]
      */
     async function readLog(reader, out=[], loopProtection = 0) {
+        /** @type {{value: string, done: boolean}} */
         const { value, done } = await reader.read();
-        if (loopProtection > 1000) {
+        if (done) { // No more values
+            return out;
+        }
+        if (loopProtection > 1000 || SIGHUP) { //value should remain...
             console.log('Loop protection triggered');
             return out.concat(value);
         }
-        if (done) {
-            return out;
-        }
-        if (loopProtection % 100 === 0) {
+        if (value.indexOf('\n') >= 0) {
             console.log(`Read ${loopProtection} lines...`);
-            console.log(out.join('\n'));
+            console.log(out.join(''));
         }
         return readLog(reader, out.concat(value), loopProtection + 1);
     }
@@ -46,53 +50,28 @@
         } catch (error) {
             console.error('Error while reading logs:', error);
         } finally {
-            reader.releaseLock();
+            await reader.cancel();
+            await reader.releaseLock();
             console.log('Read complete:');
         }
 
     }
 
-    async function resetMicrobit(microbitPort) {
-        // Hardware reset using DTR signal (more reliable than Ctrl-C)
-        console.log('Performing hardware reset...');
-        await microbitPort.setSignals({ dataTerminalReady: false });
-        await new Promise(resolve => setTimeout(resolve, 100));
-        await microbitPort.setSignals({ dataTerminalReady: true });
-        await new Promise(resolve => setTimeout(resolve, 500)); // Wait for micro:bit to restart
-        
-        // Now send Ctrl-C to get to REPL prompt
-        const writer = microbitPort.writable.getWriter();
-        const ctrlC = new Uint8Array([0x03]); // Ctrl-C
-        const ctrlD = new Uint8Array([0x04]); // Ctrl-D (soft reboot)
-        
-        await writer.write(ctrlC);
-        await new Promise(resolve => setTimeout(resolve, 200));
-        await writer.write(ctrlC);
-        await new Promise(resolve => setTimeout(resolve, 200));
-        await writer.write(ctrlC);
-        await new Promise(resolve => setTimeout(resolve, 300));
-        
-        writer.releaseLock();
-        console.log('Hardware reset and Ctrl-C sent to micro:bit');
-    }
-
     // - Request a port and open a connection.
     const port = await navigator.serial.requestPort();
-    // - Wait for the port to open.
-    await port.open({ baudRate: 115200 });
+    if (!port.opened) {
+        // - Wait for the port to open.
+        await port.open({ baudRate: 115200 });
+        console.log('Port opened:', port);
+    }
     window.microbit = port;
-    console.log('Port opened:', port);
 
     await Promise.all([
         dumpLogs(port),
-        resetMicrobit(port),
     ])
 
-    if (!reader.closed) {
-        await reader.releaseLock();
-    }
-    delete window.microbitReader;
+    await new Promise((resolve) => setTimeout(resolve, 500));
     await port.close();
     console.log('Port closed:', port);
-    delete window.microbit;
+    delete window.microbitSIGHUP;
 })()
